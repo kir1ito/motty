@@ -1,0 +1,79 @@
+# Builds the Windows installers on every push to main and keeps them as an
+# Actions artifact. It follows windows-package.yml but skips the signing service
+# and the release upload: a fork has no signing credentials, and nothing built
+# here is published.
+name: Windows main build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-main-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  viva:
+    name: Pin viva
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - name: Resolve vivaui/viva main
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.REED_REPO_TOKEN || github.token }}
+        run: echo "commit=$(gh api repos/vivaui/viva/commits/main --jq .sha)" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows
+    needs: viva
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: motty
+
+      - uses: actions/checkout@v7
+        with:
+          repository: vivaui/viva
+          ref: ${{ needs.viva.outputs.commit }}
+          path: viva
+          token: ${{ secrets.REED_REPO_TOKEN || github.token }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: motty/go.mod
+          cache-dependency-path: motty/go.sum
+
+      # The arm64 installer needs makensis 3.10 or newer.
+      - name: Install NSIS
+        run: |
+          choco install nsis -y --no-progress
+          echo "C:\Program Files (x86)\NSIS" >> "$GITHUB_PATH"
+          "/c/Program Files (x86)/NSIS/makensis.exe" -VERSION
+
+      # Without WINDOWS_CERTIFICATE* or VSIGN_* in the environment nothing is
+      # signed, which is expected for these builds.
+      - name: Build the Windows packages
+        working-directory: motty
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/release.sh --platforms windows --viva-ref "${{ needs.viva.outputs.commit }}" --ref "$GITHUB_SHA" --out "$RUNNER_TEMP/packages"
+
+      - name: Upload the installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: motty-windows
+          path: ${{ runner.temp }}/packages/motty-*
+          if-no-files-found: error
+          retention-days: 14
